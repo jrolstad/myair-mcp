@@ -13,7 +13,6 @@ import hashlib
 import os
 import re
 import time
-from typing import Any, Optional
 from urllib.parse import parse_qs, urldefrag
 
 import httpx
@@ -46,8 +45,18 @@ SLEEP_RECORDS_QUERY = """query GetPatientSleepRecords {
     sleepRecords(startMonth: "%s", endMonth: "%s") {
       items {
         startDate totalUsage sleepScore usageScore ahiScore maskScore
-        leakScore ahi maskPairCount leakPercentile
+        leakScore ahi apneaIndex hypopneaIndex maskPairCount leakPercentile
       }
+    }
+  }
+}"""
+
+TIMELINE_QUERY = """query GetDailyTherapyData($startDate: AWSDate!, $endDate: AWSDate!) {
+  getPatientWrapper {
+    dailyTherapyData(startDate: $startDate, endDate: $endDate) {
+      date ahi totalUsageHours totalSecondsInApnea
+      respiratoryEvents { startDate endDate durationSeconds eventType }
+      therapyStatusEvents { date eventType }
     }
   }
 }"""
@@ -83,6 +92,8 @@ def _normalize_sleep_record(item: dict) -> dict:
         "date": item.get("startDate"),
         "usage_minutes": item.get("totalUsage"),
         "ahi": item.get("ahi"),
+        "apnea_index": item.get("apneaIndex"),
+        "hypopnea_index": item.get("hypopneaIndex"),
         "leak_95th_l_per_min": item.get("leakPercentile"),
         "mask_on_off_count": item.get("maskPairCount"),
         "myair_score": item.get("sleepScore"),
@@ -90,6 +101,41 @@ def _normalize_sleep_record(item: dict) -> dict:
         "ahi_score": item.get("ahiScore"),
         "mask_score": item.get("maskScore"),
         "leak_score": item.get("leakScore"),
+    }
+
+
+def _event_sort_key(event: dict) -> tuple:
+    start = event.get("start")
+    return (start is None, dt.datetime.fromisoformat(start) if start else dt.datetime.min)
+
+
+def _timeline_events(item: dict) -> list[dict] | None:
+    respiratory = item.get("respiratoryEvents")
+    status = item.get("therapyStatusEvents")
+    # A null list means myAir has no event data, which is different from a night with no events.
+    if respiratory is None or status is None:
+        return None
+    events = []
+    for e in respiratory:
+        # Point events such as `rera` arrive with only an endDate.
+        event = {"type": e.get("eventType"), "start": e.get("startDate") or e.get("endDate")}
+        if e.get("startDate") and e.get("endDate"):
+            event["end"] = e["endDate"]
+        if e.get("durationSeconds") is not None:
+            event["duration_seconds"] = e["durationSeconds"]
+        events.append(event)
+    events.extend({"type": e.get("eventType"), "start": e.get("date")} for e in status)
+    return sorted(events, key=_event_sort_key)
+
+
+def _normalize_timeline(item: dict) -> dict:
+    hours = item.get("totalUsageHours")
+    return {
+        "date": item.get("date"),
+        "ahi": item.get("ahi"),
+        "usage_minutes": round(hours * 60) if hours is not None else None,
+        "seconds_in_apnea": item.get("totalSecondsInApnea"),
+        "events": _timeline_events(item),
     }
 
 
@@ -105,12 +151,12 @@ def _normalize_device(item: dict) -> dict:
 
 
 class MyAirClient:
-    def __init__(self, username: Optional[str] = None, password: Optional[str] = None):
+    def __init__(self, username: str | None = None, password: str | None = None):
         self._username = username or os.environ["MYAIR_USERNAME"]
         self._password = password or os.environ["MYAIR_PASSWORD"]
-        self._access_token: Optional[str] = None
+        self._access_token: str | None = None
         self._access_token_exp: float = 0.0
-        self._country: Optional[str] = None
+        self._country: str | None = None
 
     async def _login(self, client: httpx.AsyncClient) -> None:
         resp = await client.post(
@@ -177,10 +223,12 @@ class MyAirClient:
     def _token_valid(self) -> bool:
         return self._access_token is not None and time.time() < self._access_token_exp - 60
 
-    async def _post_graphql(self, client: httpx.AsyncClient, operation: str, query: str) -> httpx.Response:
+    async def _post_graphql(
+        self, client: httpx.AsyncClient, operation: str, query: str, variables: dict | None
+    ) -> httpx.Response:
         return await client.post(
             GRAPHQL_URL,
-            json={"operationName": operation, "variables": {}, "query": query},
+            json={"operationName": operation, "variables": variables or {}, "query": query},
             headers={
                 **HANDSET_HEADERS,
                 "x-api-key": APPSYNC_API_KEY,
@@ -199,16 +247,16 @@ class MyAirClient:
                 return True
         return False
 
-    async def _query(self, operation: str, query: str) -> dict:
+    async def _query(self, operation: str, query: str, variables: dict | None = None) -> dict:
         async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
             if not self._token_valid():
                 await self._login(client)
-            resp = await self._post_graphql(client, operation, query)
+            resp = await self._post_graphql(client, operation, query, variables)
             body = resp.json()
             if self._is_unauthorized(resp, body):
                 # One fresh login only: repeated failed logins can lock the Okta account.
                 await self._login(client)
-                resp = await self._post_graphql(client, operation, query)
+                resp = await self._post_graphql(client, operation, query, variables)
                 body = resp.json()
                 if self._is_unauthorized(resp, body):
                     raise MyAirAuthError(f"myAir rejected a fresh token for {operation}")
@@ -226,6 +274,16 @@ class MyAirClient:
             "devices": [_normalize_device(d) for d in wrapper.get("fgDevices") or []],
             "masks": [m.get("maskCode") for m in wrapper.get("masks") or [] if m.get("maskCode")],
         }
+
+    async def get_nightly_timelines(self, start: dt.date, end: dt.date) -> list[dict]:
+        """Nightly therapy timelines for start..end (inclusive), newest first."""
+        wrapper = await self._query(
+            "GetDailyTherapyData",
+            TIMELINE_QUERY,
+            {"startDate": start.isoformat(), "endDate": end.isoformat()},
+        )
+        timelines = [_normalize_timeline(d) for d in wrapper.get("dailyTherapyData") or []]
+        return sorted(timelines, key=lambda t: t["date"] or "", reverse=True)
 
     async def get_sleep_records(self, start: dt.date, end: dt.date) -> list[dict]:
         """Nightly records with start <= date <= end, newest first.

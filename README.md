@@ -17,6 +17,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that w
 | `get_devices` | CPAP device(s) and mask: name, series, serial, last data upload time |
 | `get_sleep_records(days=30)` | Nightly records for the last `days` nights, newest first |
 | `get_latest_sleep` | Most recent night, served from the cached history with no extra API call |
+| `get_nightly_timeline(date=None, days=1)` | Timestamped respiratory and therapy events for up to 31 nights ending on `date` (defaults to the latest night) |
 | `reset_cache` | Clear cached data and the login token |
 
 Each nightly record has these fields:
@@ -26,11 +27,25 @@ Each nightly record has these fields:
 | `date` | Therapy night (the evening the session started), `YYYY-MM-DD` |
 | `usage_minutes` | Mask-on time. Unused nights are included with `0` |
 | `ahi` | Apnea-hypopnea index (events/hour) |
+| `apnea_index` / `hypopnea_index` | The two parts of `ahi` (events/hour) |
 | `leak_95th_l_per_min` | 95th-percentile mask leak (L/min) |
 | `mask_on_off_count` | Times the mask was put on or taken off |
 | `myair_score` | Total myAir score (0-100). It is the sum of `usage_score` (max 70), `ahi_score` (5), `mask_score` (5) and `leak_score` (20) |
 
 The machine uploads over cellular after a session ends, so last night's record may not exist until mid-morning. Compare `get_devices` → `last_sleep_data_report_time` with the latest `date`.
+
+### Nightly timeline
+
+`get_nightly_timeline` returns, for each night, the night's `ahi`, `usage_minutes` and `seconds_in_apnea`, plus a chronological `events` list. `events` is `null` when myAir has no event data for the night, and an empty list when the night simply had no events.
+
+- **Every event** has a `type` and a `start`. Timestamps are ISO 8601 in local time with the UTC offset, exactly as myAir reports them. A night's events continue past midnight into the next calendar day.
+- **Respiratory events** also have `end` and `duration_seconds` when myAir provides them:
+  - `obstructiveApnea`, `centralApnea`, `apnea` (unclassified) and `hypopnea` count toward AHI.
+  - `rera` is a point event with no end or duration, and it does not count toward AHI.
+- **Therapy events** are `therapyStart`, `therapyStop`, `maskOn`, `maskOff` and `powerOff`.
+- **Unrecognized types** are passed through unchanged.
+
+One request covers the whole range. 31 nights is about 21K characters. The timeline query (`GetDailyTherapyData`) and the index fields were documented upstream in prestomation/resmed_myair_sensors 0.3.0.
 
 ## Configuration
 

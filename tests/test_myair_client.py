@@ -52,6 +52,8 @@ def _raw_record(date: str, usage: int = 420) -> dict:
         "maskScore": 5,
         "leakScore": 20,
         "ahi": 0.4,
+        "apneaIndex": 0.3,
+        "hypopneaIndex": 0.1,
         "maskPairCount": 1,
         "leakPercentile": 13.2,
     }
@@ -183,6 +185,8 @@ async def test_sleep_records_filtered_to_window_and_sorted_newest_first(client):
         "date": "2026-11-23",
         "usage_minutes": 420,
         "ahi": 0.4,
+        "apnea_index": 0.3,
+        "hypopnea_index": 0.1,
         "leak_95th_l_per_min": 13.2,
         "mask_on_off_count": 1,
         "myair_score": 100,
@@ -232,3 +236,176 @@ async def test_get_devices_normalizes_fields(client):
     assert result["masks"] == ["F30"]
     assert result["devices"][0]["name"] == "AirSense 11 AutoSet"
     assert result["devices"][0]["last_sleep_data_report_time"] == "2026-11-24T13:55:38.000+00:00"
+
+
+@respx.mock
+async def test_sleep_records_query_requests_index_fields(client):
+    _mock_login(respx)
+    gql = respx.post(GRAPHQL).respond(200, json=_sleep_body([]))
+
+    await client.get_sleep_records(dt.date(2026, 11, 1), dt.date(2026, 11, 24))
+
+    assert "apneaIndex hypopneaIndex" in json.loads(gql.calls.last.request.content)["query"]
+
+
+def _timeline(date: str, respiratory=None, status=None, hours: float = 8.8166666667) -> dict:
+    return {
+        "date": date,
+        "ahi": 0.2,
+        "totalUsageHours": hours,
+        "totalSecondsInApnea": 20,
+        "respiratoryEvents": respiratory,
+        "therapyStatusEvents": status,
+    }
+
+
+# Shapes copied from the real 2026-11-27 night, including a `rera` with only an endDate.
+NIGHT_RESPIRATORY = [
+    {
+        "startDate": "2026-11-28T05:02:05.292-08:00",
+        "endDate": "2026-11-28T05:02:15.292-08:00",
+        "durationSeconds": 10,
+        "eventType": "centralApnea",
+    },
+    {
+        "startDate": None,
+        "endDate": "2026-11-28T02:42:01.496-08:00",
+        "durationSeconds": None,
+        "eventType": "rera",
+    },
+]
+NIGHT_STATUS = [
+    {"date": "2026-11-28T06:52:24.449-08:00", "eventType": "therapyStop"},
+    {"date": "2026-11-27T22:03:21.773-08:00", "eventType": "therapyStart"},
+]
+
+
+def _timeline_body(days: list) -> dict:
+    return {"data": {"getPatientWrapper": {"dailyTherapyData": days}}}
+
+
+@respx.mock
+async def test_timeline_sends_date_variables(client):
+    _mock_login(respx)
+    gql = respx.post(GRAPHQL).respond(200, json=_timeline_body([]))
+
+    await client.get_nightly_timelines(dt.date(2026, 11, 25), dt.date(2026, 11, 29))
+
+    sent = json.loads(gql.calls.last.request.content)
+    assert sent["operationName"] == "GetDailyTherapyData"
+    assert sent["variables"] == {"startDate": "2026-11-25", "endDate": "2026-11-29"}
+
+
+@respx.mock
+async def test_other_queries_send_empty_variables(client):
+    _mock_login(respx)
+    gql = respx.post(GRAPHQL).respond(200, json=_sleep_body([]))
+
+    await client.get_sleep_records(dt.date(2026, 11, 1), dt.date(2026, 11, 24))
+
+    assert json.loads(gql.calls.last.request.content)["variables"] == {}
+
+
+@respx.mock
+async def test_timeline_merges_and_sorts_events_with_rera(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(
+        200, json=_timeline_body([_timeline("2026-11-27", NIGHT_RESPIRATORY, NIGHT_STATUS)])
+    )
+
+    [night] = await client.get_nightly_timelines(dt.date(2026, 11, 27), dt.date(2026, 11, 27))
+
+    assert night["date"] == "2026-11-27"
+    assert night["ahi"] == 0.2
+    assert night["usage_minutes"] == 529
+    assert night["seconds_in_apnea"] == 20
+    assert night["events"] == [
+        {"type": "therapyStart", "start": "2026-11-27T22:03:21.773-08:00"},
+        {"type": "rera", "start": "2026-11-28T02:42:01.496-08:00"},
+        {
+            "type": "centralApnea",
+            "start": "2026-11-28T05:02:05.292-08:00",
+            "end": "2026-11-28T05:02:15.292-08:00",
+            "duration_seconds": 10,
+        },
+        {"type": "therapyStop", "start": "2026-11-28T06:52:24.449-08:00"},
+    ]
+
+
+@respx.mock
+async def test_timeline_sorts_across_offsets_and_short_fractions(client):
+    _mock_login(respx)
+    status = [
+        {"date": "2026-11-28T06:52:24.45-08:00", "eventType": "maskOff"},
+        {"date": "2026-11-28T14:52:24.4+00:00", "eventType": "therapyStop"},
+    ]
+    respx.post(GRAPHQL).respond(200, json=_timeline_body([_timeline("2026-11-27", [], status)]))
+
+    [night] = await client.get_nightly_timelines(dt.date(2026, 11, 27), dt.date(2026, 11, 27))
+
+    assert [e["type"] for e in night["events"]] == ["therapyStop", "maskOff"]
+
+
+@respx.mock
+async def test_timeline_null_event_list_is_null_not_empty(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(
+        200,
+        json=_timeline_body(
+            [
+                _timeline("2026-11-26", respiratory=None, status=NIGHT_STATUS),
+                _timeline("2026-11-25", respiratory=[], status=[]),
+            ]
+        ),
+    )
+
+    nights = await client.get_nightly_timelines(dt.date(2026, 11, 25), dt.date(2026, 11, 26))
+
+    assert nights[0]["date"] == "2026-11-26"
+    assert nights[0]["events"] is None
+    assert nights[1]["events"] == []
+
+
+@respx.mock
+async def test_timeline_unknown_event_type_passes_through(client):
+    _mock_login(respx)
+    status = [{"date": "2026-11-27T22:03:21.773-08:00", "eventType": "somethingNew"}]
+    respx.post(GRAPHQL).respond(200, json=_timeline_body([_timeline("2026-11-27", [], status)]))
+
+    [night] = await client.get_nightly_timelines(dt.date(2026, 11, 27), dt.date(2026, 11, 27))
+
+    assert night["events"][0]["type"] == "somethingNew"
+
+
+@respx.mock
+async def test_timeline_newest_first_and_null_data(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json=_timeline_body(
+                    [_timeline("2026-11-25", [], []), _timeline("2026-11-27", [], [])]
+                ),
+            ),
+            httpx.Response(200, json=_timeline_body(None)),
+        ]
+    )
+
+    nights = await client.get_nightly_timelines(dt.date(2026, 11, 25), dt.date(2026, 11, 27))
+    empty = await client.get_nightly_timelines(dt.date(2026, 11, 25), dt.date(2026, 11, 27))
+
+    assert [n["date"] for n in nights] == ["2026-11-27", "2026-11-25"]
+    assert empty == []
+
+
+@respx.mock
+async def test_timeline_missing_usage_hours_is_none(client):
+    _mock_login(respx)
+    night = _timeline("2026-11-27", [], [])
+    night["totalUsageHours"] = None
+    respx.post(GRAPHQL).respond(200, json=_timeline_body([night]))
+
+    [result] = await client.get_nightly_timelines(dt.date(2026, 11, 27), dt.date(2026, 11, 27))
+
+    assert result["usage_minutes"] is None

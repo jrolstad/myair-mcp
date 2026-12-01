@@ -5,8 +5,10 @@ import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 import server
+from myair_client import MyAirAuthError
 
 
 def _days_ago(n: int) -> str:
@@ -89,3 +91,56 @@ async def test_reset_cache_clears_data_and_client(mock_client):
     await server.get_devices()
     assert instance.get_devices.await_count == 2
     assert ctor.call_count == 2
+
+
+@pytest.fixture
+def timeline_client(mock_client):
+    _ctor, instance = mock_client
+    instance.get_nightly_timelines.return_value = [{"date": _days_ago(1), "events": []}]
+    return instance
+
+
+async def test_timeline_defaults_to_latest_record_date(timeline_client):
+    await server.get_nightly_timeline()
+    latest = dt.date.today() - dt.timedelta(days=1)
+    timeline_client.get_nightly_timelines.assert_awaited_once_with(latest, latest)
+
+
+async def test_timeline_default_falls_back_to_today_without_records(timeline_client):
+    timeline_client.get_sleep_records.return_value = []
+    await server.get_nightly_timeline()
+    today = dt.date.today()
+    timeline_client.get_nightly_timelines.assert_awaited_once_with(today, today)
+
+
+async def test_timeline_explicit_date_and_days(timeline_client):
+    await server.get_nightly_timeline(date="2026-11-29", days=5)
+    timeline_client.get_nightly_timelines.assert_awaited_once_with(
+        dt.date(2026, 11, 25), dt.date(2026, 11, 29)
+    )
+    timeline_client.get_sleep_records.assert_not_awaited()
+
+
+@pytest.mark.parametrize("days, first", [(0, dt.date(2026, 11, 29)), (500, dt.date(2026, 10, 30))])
+async def test_timeline_days_clamped(timeline_client, days, first):
+    await server.get_nightly_timeline(date="2026-11-29", days=days)
+    timeline_client.get_nightly_timelines.assert_awaited_once_with(first, dt.date(2026, 11, 29))
+
+
+async def test_timeline_bad_date_raises_clear_error(timeline_client):
+    with pytest.raises(ToolError, match="YYYY-MM-DD"):
+        await server.get_nightly_timeline(date="11/29/2026")
+
+
+async def test_timeline_cached_per_range(timeline_client):
+    await server.get_nightly_timeline(date="2026-11-29", days=5)
+    await server.get_nightly_timeline(date="2026-11-29", days=5)
+    await server.get_nightly_timeline(date="2026-11-29", days=7)
+    assert timeline_client.get_nightly_timelines.await_count == 2
+
+
+async def test_myair_errors_surface_as_tool_errors(mock_client):
+    _ctor, instance = mock_client
+    instance.get_devices.side_effect = MyAirAuthError("myAir login rejected: Authentication failed")
+    with pytest.raises(ToolError, match="login rejected"):
+        await server.get_devices()
