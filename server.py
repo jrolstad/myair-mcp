@@ -175,7 +175,7 @@ async def get_nightly_timeline(date: str | None = None, days: int = 1) -> list:
 
 @mcp.tool()
 async def reset_cache() -> str:
-    """Clear cached myAir data and the login token, forcing a fresh login and fetch."""
+    """Clear cached myAir data, the login token, and any failed-login pause."""
     global _client
     _cache.clear()
     _client = None

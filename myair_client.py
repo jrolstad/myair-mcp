@@ -80,6 +80,20 @@ class MyAirAuthError(MyAirError):
     """Raised when Okta or AppSync rejects the credentials or token."""
 
 
+def _json_object(resp: httpx.Response, action: str) -> dict:
+    try:
+        payload = resp.json()
+    except ValueError as err:
+        raise MyAirError(
+            f"myAir {action} returned a non-JSON response (HTTP {resp.status_code})"
+        ) from err
+    if not isinstance(payload, dict):
+        raise MyAirError(
+            f"myAir {action} returned an unexpected response (HTTP {resp.status_code})"
+        )
+    return payload
+
+
 def _pkce_pair() -> tuple[str, str]:
     verifier = re.sub("[^a-zA-Z0-9]+", "", base64.urlsafe_b64encode(os.urandom(40)).decode())
     digest = hashlib.sha256(verifier.encode()).digest()
@@ -152,21 +166,90 @@ def _normalize_device(item: dict) -> dict:
 
 class MyAirClient:
     def __init__(self, username: str | None = None, password: str | None = None):
+        self._username_override = username
+        self._password_override = password
         self._username = username or os.environ["MYAIR_USERNAME"]
         self._password = password or os.environ["MYAIR_PASSWORD"]
         self._access_token: str | None = None
         self._access_token_exp: float = 0.0
         self._country: str | None = None
+        self._login_error: str | None = None
+        self._login_error_username: str | None = None
+        self._login_error_password: str | None = None
+
+    def _refresh_credentials(self) -> None:
+        if self._username_override is None:
+            self._username = os.environ["MYAIR_USERNAME"]
+        if self._password_override is None:
+            self._password = os.environ["MYAIR_PASSWORD"]
+
+    def _login_blocked(self) -> bool:
+        return (
+            self._login_error is not None
+            and self._username == self._login_error_username
+            and self._password == self._login_error_password
+        )
+
+    def _remember_login_failure(self, err: MyAirAuthError) -> None:
+        self._access_token = None
+        self._access_token_exp = 0.0
+        self._country = None
+        self._login_error = str(err)
+        self._login_error_username = self._username
+        self._login_error_password = self._password
+
+    def _clear_login_failure(self) -> None:
+        self._login_error = None
+        self._login_error_username = None
+        self._login_error_password = None
+
+    async def _request(
+        self, client: httpx.AsyncClient, method: str, url: str, action: str, **kwargs
+    ) -> httpx.Response:
+        try:
+            return await client.request(method, url, **kwargs)
+        except httpx.TimeoutException as err:
+            raise MyAirError(f"myAir {action} timed out") from err
+        except httpx.RequestError as err:
+            raise MyAirError(f"myAir {action} connection failed") from err
 
     async def _login(self, client: httpx.AsyncClient) -> None:
-        resp = await client.post(
+        self._refresh_credentials()
+        if self._login_blocked():
+            raise MyAirAuthError(
+                f"{self._login_error} Further login attempts are paused until "
+                "credentials change or reset_cache is called."
+            )
+        try:
+            await self._authenticate(client)
+        except MyAirAuthError as err:
+            self._remember_login_failure(err)
+            raise
+        self._clear_login_failure()
+
+    async def _authenticate(self, client: httpx.AsyncClient) -> None:
+        resp = await self._request(
+            client,
+            "POST",
             f"{OKTA_URL}/api/v1/authn",
+            "login",
             json={"username": self._username, "password": self._password},
             headers={"Accept": "application/json"},
         )
-        body = resp.json()
+        if resp.status_code == 401:
+            summary = None
+            try:
+                rejected = resp.json()
+            except ValueError:
+                rejected = None
+            if isinstance(rejected, dict):
+                summary = rejected.get("errorSummary")
+            raise MyAirAuthError(f"myAir login rejected: {summary or resp.status_code}")
+        body = _json_object(resp, "login")
+        if resp.status_code != 200:
+            raise MyAirError(f"myAir login failed with HTTP {resp.status_code}")
         status = body.get("status")
-        if resp.status_code == 401 or status is None:
+        if status is None:
             raise MyAirAuthError(f"myAir login rejected: {body.get('errorSummary', resp.status_code)}")
         if status == "MFA_REQUIRED":
             raise MyAirAuthError("myAir login requires MFA, which this server does not support")
@@ -174,8 +257,11 @@ class MyAirClient:
             raise MyAirAuthError(f"Unexpected myAir login status: {status}")
 
         verifier, challenge = _pkce_pair()
-        resp = await client.get(
+        resp = await self._request(
+            client,
+            "GET",
             f"{OKTA_URL}/oauth2/{AUTH_SERVER_ID}/v1/authorize",
+            "authorize",
             params={
                 "client_id": CLIENT_ID,
                 "code_challenge": challenge,
@@ -192,10 +278,15 @@ class MyAirClient:
         fragment = urldefrag(resp.headers.get("location", "")).fragment
         codes = parse_qs(fragment).get("code")
         if not codes:
+            if resp.status_code >= 400:
+                raise MyAirError(f"myAir authorize failed with HTTP {resp.status_code}")
             raise MyAirAuthError("myAir authorize step returned no authorization code")
 
-        resp = await client.post(
+        resp = await self._request(
+            client,
+            "POST",
             f"{OKTA_URL}/oauth2/{AUTH_SERVER_ID}/v1/token",
+            "token exchange",
             data={
                 "client_id": CLIENT_ID,
                 "redirect_uri": REDIRECT_URI,
@@ -205,13 +296,22 @@ class MyAirClient:
             },
             headers={"Accept": "application/json"},
         )
-        tokens = resp.json()
+        tokens = _json_object(resp, "token exchange")
+        if resp.status_code != 200:
+            if resp.status_code in (400, 401, 403):
+                raise MyAirAuthError(
+                    f"myAir token exchange failed: {tokens.get('error', resp.status_code)}"
+                )
+            raise MyAirError(f"myAir token exchange failed with HTTP {resp.status_code}")
         if "access_token" not in tokens or "id_token" not in tokens:
             raise MyAirAuthError(f"myAir token exchange failed: {tokens.get('error', resp.status_code)}")
 
         # Signature verification is skipped: we only read claims from tokens Okta just issued to us.
-        id_claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
-        access_claims = jwt.decode(tokens["access_token"], options={"verify_signature": False})
+        try:
+            id_claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
+            access_claims = jwt.decode(tokens["access_token"], options={"verify_signature": False})
+        except jwt.PyJWTError as err:
+            raise MyAirError("myAir token response could not be decoded") from err
         country = id_claims.get("myAirCountryId")
         if not country:
             raise MyAirError("myAirCountryId claim missing from id_token")
@@ -226,8 +326,11 @@ class MyAirClient:
     async def _post_graphql(
         self, client: httpx.AsyncClient, operation: str, query: str, variables: dict | None
     ) -> httpx.Response:
-        return await client.post(
+        return await self._request(
+            client,
+            "POST",
             GRAPHQL_URL,
+            operation,
             json={"operationName": operation, "variables": variables or {}, "query": query},
             headers={
                 **HANDSET_HEADERS,
@@ -236,6 +339,18 @@ class MyAirClient:
                 "rmdcountry": self._country or "",
             },
         )
+
+    def _graphql_body(self, resp: httpx.Response, operation: str) -> dict:
+        if resp.status_code == 401:
+            try:
+                payload = resp.json()
+            except ValueError:
+                return {}
+            return payload if isinstance(payload, dict) else {}
+        body = _json_object(resp, operation)
+        if resp.status_code != 200:
+            raise MyAirError(f"myAir {operation} failed with HTTP {resp.status_code}")
+        return body
 
     @staticmethod
     def _is_unauthorized(resp: httpx.Response, body: dict) -> bool:
@@ -252,12 +367,12 @@ class MyAirClient:
             if not self._token_valid():
                 await self._login(client)
             resp = await self._post_graphql(client, operation, query, variables)
-            body = resp.json()
+            body = self._graphql_body(resp, operation)
             if self._is_unauthorized(resp, body):
                 # One fresh login only: repeated failed logins can lock the Okta account.
                 await self._login(client)
                 resp = await self._post_graphql(client, operation, query, variables)
-                body = resp.json()
+                body = self._graphql_body(resp, operation)
                 if self._is_unauthorized(resp, body):
                     raise MyAirAuthError(f"myAir rejected a fresh token for {operation}")
         if body.get("errors"):
