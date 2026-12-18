@@ -409,3 +409,213 @@ async def test_timeline_missing_usage_hours_is_none(client):
     [result] = await client.get_nightly_timelines(dt.date(2026, 11, 27), dt.date(2026, 11, 27))
 
     assert result["usage_minutes"] is None
+
+
+def _assert_secret_free(err: BaseException, *secrets: str) -> None:
+    text = str(err)
+    for secret in secrets:
+        assert secret not in text
+
+
+@respx.mock
+async def test_failed_login_is_not_retried_on_later_calls(client):
+    authn = respx.post(AUTHN).respond(401, json={"errorSummary": "Authentication failed"})
+
+    with pytest.raises(MyAirAuthError, match="Authentication failed"):
+        await client.get_devices()
+    with pytest.raises(MyAirAuthError, match="paused until credentials change or reset_cache"):
+        await client.get_sleep_records(dt.date(2026, 11, 1), dt.date(2026, 11, 24))
+
+    assert authn.call_count == 1
+
+
+@respx.mock
+async def test_mfa_required_is_not_retried_on_later_calls(client):
+    authn = respx.post(AUTHN).respond(200, json={"status": "MFA_REQUIRED", "stateToken": "st"})
+
+    with pytest.raises(MyAirAuthError, match="MFA"):
+        await client.get_devices()
+    with pytest.raises(MyAirAuthError, match="paused until credentials change or reset_cache"):
+        await client.get_devices()
+
+    assert authn.call_count == 1
+
+
+@respx.mock
+async def test_new_client_can_login_after_previous_failure():
+    failed = MyAirClient(username="user@example.com", password="wrong")
+    authn = respx.post(AUTHN).respond(401, json={"errorSummary": "Authentication failed"})
+
+    with pytest.raises(MyAirAuthError, match="Authentication failed"):
+        await failed.get_devices()
+
+    recovered = MyAirClient(username="user@example.com", password="pw")
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(200, json={"data": {"getPatientWrapper": {"fgDevices": [], "masks": []}}})
+
+    result = await recovered.get_devices()
+
+    assert result == {"devices": [], "masks": []}
+    assert authn.call_count == 2
+
+
+@respx.mock
+async def test_login_retries_after_env_credentials_change(monkeypatch):
+    monkeypatch.setenv("MYAIR_USERNAME", "user@example.com")
+    monkeypatch.setenv("MYAIR_PASSWORD", "wrong")
+    client = MyAirClient()
+    authn = respx.post(AUTHN).respond(401, json={"errorSummary": "Authentication failed"})
+
+    with pytest.raises(MyAirAuthError, match="Authentication failed"):
+        await client.get_devices()
+    with pytest.raises(MyAirAuthError, match="paused"):
+        await client.get_devices()
+    assert authn.call_count == 1
+
+    monkeypatch.setenv("MYAIR_PASSWORD", "pw")
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(200, json={"data": {"getPatientWrapper": {"fgDevices": [], "masks": []}}})
+
+    result = await client.get_devices()
+
+    assert result == {"devices": [], "masks": []}
+    assert authn.call_count == 2
+
+
+@respx.mock
+async def test_network_error_does_not_pause_later_logins(client):
+    authn = respx.post(AUTHN).mock(side_effect=httpx.ConnectError("connection refused"))
+
+    with pytest.raises(MyAirError, match="connection failed"):
+        await client.get_devices()
+
+    authn.mock(side_effect=None)
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(200, json={"data": {"getPatientWrapper": {"fgDevices": [], "masks": []}}})
+
+    result = await client.get_devices()
+
+    assert result == {"devices": [], "masks": []}
+    assert authn.call_count == 2
+
+
+@respx.mock
+async def test_login_timeout_raises_secret_free_error(client):
+    respx.post(AUTHN).mock(side_effect=httpx.TimeoutException("timed out"))
+
+    with pytest.raises(MyAirError, match="login timed out") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw", "user@example.com")
+
+
+@respx.mock
+async def test_graphql_timeout_raises_secret_free_error(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).mock(side_effect=httpx.TimeoutException("timed out"))
+
+    with pytest.raises(MyAirError, match="timed out") as caught:
+        await client.get_devices()
+
+    token = client._access_token or ""
+    _assert_secret_free(caught.value, "pw", token, "Bearer")
+
+
+@respx.mock
+async def test_graphql_connection_error_raises_myair_error(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).mock(side_effect=httpx.ConnectError("connection refused"))
+
+    with pytest.raises(MyAirError, match="connection failed") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw", client._access_token or "")
+
+
+@respx.mock
+async def test_graphql_non_200_raises_myair_error(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(503, json={"message": "unavailable"})
+
+    with pytest.raises(MyAirError, match="HTTP 503") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw", client._access_token or "")
+
+
+@respx.mock
+async def test_graphql_non_json_raises_myair_error(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(200, text="<html>nope</html>")
+
+    with pytest.raises(MyAirError, match="non-JSON") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw", client._access_token or "", "<html>")
+
+
+@respx.mock
+async def test_okta_non_json_raises_myair_error(client):
+    respx.post(AUTHN).respond(200, text="not-json")
+
+    with pytest.raises(MyAirError, match="non-JSON") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw")
+
+
+@respx.mock
+async def test_okta_non_200_raises_myair_error(client):
+    respx.post(AUTHN).respond(503, json={"errorSummary": "unavailable"})
+
+    with pytest.raises(MyAirError, match="HTTP 503") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw")
+
+
+@respx.mock
+async def test_token_exchange_http_error_raises_myair_error(client):
+    respx.post(AUTHN).respond(200, json={"status": "SUCCESS", "sessionToken": "sess"})
+    respx.get(AUTHORIZE).respond(
+        302, headers={"location": "https://myair.resmed.com#code=abc&state=myair-mcp"}
+    )
+    respx.post(TOKEN).respond(503, json={"error": "unavailable"})
+
+    with pytest.raises(MyAirError, match="HTTP 503") as caught:
+        await client.get_devices()
+
+    _assert_secret_free(caught.value, "pw", "sess", "abc")
+
+
+@respx.mock
+async def test_okta_http_error_does_not_pause_later_logins(client):
+    authn = respx.post(AUTHN).respond(503, json={"errorSummary": "unavailable"})
+
+    with pytest.raises(MyAirError, match="HTTP 503"):
+        await client.get_devices()
+
+    authn.mock(side_effect=None)
+    _mock_login(respx)
+    respx.post(GRAPHQL).respond(200, json={"data": {"getPatientWrapper": {"fgDevices": [], "masks": []}}})
+
+    result = await client.get_devices()
+
+    assert result == {"devices": [], "masks": []}
+    assert authn.call_count == 2
+
+
+@respx.mock
+async def test_graphql_401_non_json_still_retries_once(client):
+    _mock_login(respx)
+    respx.post(GRAPHQL).mock(
+        side_effect=[
+            httpx.Response(401, text="unauthorized"),
+            httpx.Response(200, json={"data": {"getPatientWrapper": {"fgDevices": [], "masks": []}}}),
+        ]
+    )
+
+    result = await client.get_devices()
+
+    assert result == {"devices": [], "masks": []}
+    assert respx.routes[0].call_count == 2

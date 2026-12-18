@@ -18,7 +18,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that w
 | `get_sleep_records(days=30)` | Nightly records for the last `days` nights, newest first |
 | `get_latest_sleep` | Most recent night, served from the cached history with no extra API call |
 | `get_nightly_timeline(date=None, days=1)` | Timestamped respiratory and therapy events for up to 31 nights ending on `date` (defaults to the latest night) |
-| `reset_cache` | Clear cached data and the login token |
+| `reset_cache` | Clear cached data, the login token, and a failed-login pause |
 
 Each nightly record has these fields:
 
@@ -54,7 +54,7 @@ MYAIR_USERNAME=your_myair_account_email
 MYAIR_PASSWORD=your_myair_account_password
 ```
 
-Only **North America** accounts are supported. Login uses Okta (primary auth, then a PKCE authorization code, then a token). Accounts that require email MFA (the EU region) are rejected with a clear error. myAir issues no refresh token, so the server logs in again when the 1-hour access token expires. After a failed login it does not retry in a loop, which avoids locking the account.
+Only **North America** accounts are supported. Login uses Okta (primary auth, then a PKCE authorization code, then a token). Accounts that require email MFA (the EU region) are rejected with a clear error. myAir issues no refresh token, so the server logs in again when the 1-hour access token expires. After a failed login the server remembers the failure and does not try Okta again until the credentials change or `reset_cache` is called, which avoids locking the account. A stale token that myAir rejects with HTTP 401 still gets one fresh login.
 
 The full history comes back in a single API call. The server caches it in memory for 30 minutes and slices it per request. Nothing is written to disk.
 
